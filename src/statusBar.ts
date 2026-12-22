@@ -9,7 +9,7 @@
  */
 
 import * as vscode from 'vscode';
-import { getLoginStatus } from './accountManager';
+import { aasStatus, describeAasError } from './aas';
 
 let statusBarItem: vscode.StatusBarItem | undefined;
 let pollingInterval: ReturnType<typeof setInterval> | undefined;
@@ -58,14 +58,26 @@ export async function updateStatusBar(): Promise<void> {
         return;
     }
 
-    const status = getLoginStatus();
-
-    if (status.type === 'known') {
-        statusBarItem.text = `$(account) ${status.label}`;
-    } else if (status.type === 'unknown') {
-        statusBarItem.text = `$(account) Unknown`;
-    } else {
-        statusBarItem.text = `$(account) No Account`;
+    // Account matching (by the account id inside the credentials) is done by aas
+    try {
+        const status = await aasStatus();
+        if (!statusBarItem) {
+            return; // Disposed while aas was running
+        }
+        statusBarItem.tooltip = 'Click to switch Claude Code account';
+        if (status.status === 'known' && status.account) {
+            statusBarItem.text = `$(account) ${status.account.label}`;
+        } else if (status.status === 'unknown') {
+            statusBarItem.text = `$(account) Unknown`;
+        } else {
+            statusBarItem.text = `$(account) No Account`;
+        }
+    } catch (error) {
+        if (!statusBarItem) {
+            return;
+        }
+        statusBarItem.text = `$(account) Error`;
+        statusBarItem.tooltip = describeAasError(error);
     }
 }
 

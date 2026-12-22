@@ -6,27 +6,41 @@
  * - Register commands
  * - Initialize status bar
  * - Set up command handlers
+ *
+ * Every account action is done by the aas CLI (agent-account-switch, see aas.ts);
+ * this file only holds the VS Code UI: pickers, prompts, the login terminal and window reloads.
  */
 
 import * as vscode from 'vscode';
 import { createStatusBarItem, updateStatusBar, disposeStatusBar } from './statusBar';
 import {
-    addAccount,
-    switchAccount,
-    removeAccount,
-    renameAccount,
-    linkCurrentSession,
-    listAccounts,
-    getActiveAccountId,
-    getLoginStatus,
-    backupActiveAccount,
-    getCurrentRefreshToken,
-    clearActiveAccount,
-    findAccountByEmail
-} from './accountManager';
-import { getCurrentIdentity } from './authFiles';
+    configureAas,
+    describeAasError,
+    AasError,
+    AasAccount,
+    LoginCommand,
+    StatusData,
+    aasStatus,
+    aasList,
+    aasSwitch,
+    aasSave,
+    aasRemove,
+    aasRename,
+    aasLink,
+    aasLoginBegin,
+    aasLoginFinish,
+    aasImportCcSwitcher
+} from './aas';
+import { AasLocator } from './aasUpdater';
 
 let outputChannel: vscode.OutputChannel | undefined;
+let locator: AasLocator | undefined;
+
+/** globalState key: the one-time import of the old ~/.claude/.cc-switcher store has been done */
+const STATE_LEGACY_IMPORT_DONE = 'aas.legacyImportDone';
+
+/** aas refuses labels longer than this */
+const LABEL_MAX_LENGTH = 64;
 
 /**
  * Write a timestamped line to the "CC Account Switcher" output panel
@@ -35,57 +49,109 @@ function log(message: string): void {
     outputChannel?.appendLine(`[${new Date().toLocaleTimeString()}] ${message}`);
 }
 
+/**
+ * Show an aas failure to the user (text built from its error code) and log it
+ */
+function showAasError(action: string, error: unknown): void {
+    const text = describeAasError(error);
+    log(`${action} failed: ${error instanceof AasError ? `${error.code}: ${error.message}` : error}`);
+    vscode.window.showErrorMessage(text);
+}
+
 export function activate(context: vscode.ExtensionContext) {
     console.log('CC Account Switcher extension is now active');
 
     outputChannel = vscode.window.createOutputChannel('CC Account Switcher');
     context.subscriptions.push(outputChannel);
 
+    locator = new AasLocator(context, log);
+    const aasLocator = locator;
+    configureAas(() => aasLocator.resolve(), log);
+    const active = aasLocator.active();
+    log(`Using aas ${active.version} (${active.source}): ${active.path}`);
+
     // Create status bar item
     createStatusBarItem(context);
 
-    // Register command: Switch Account
-    const switchCmd = vscode.commands.registerCommand('cc-switcher.switchAccount', async () => {
-        await handleSwitchAccount();
-    });
+    const commands: [string, () => Promise<void>][] = [
+        ['cc-switcher.switchAccount', handleSwitchAccount],
+        ['cc-switcher.addAccount', handleAddAccount],
+        ['cc-switcher.addNewAccount', handleAddNewAccount],
+        ['cc-switcher.removeAccount', handleRemoveAccount],
+        ['cc-switcher.listAccounts', handleListAccounts],
+        ['cc-switcher.renameAccount', handleRenameAccount],
+        ['cc-switcher.linkCurrentSession', handleLinkSession],
+        ['cc-switcher.updateCli', handleUpdateCli]
+    ];
+    for (const [id, handler] of commands) {
+        context.subscriptions.push(vscode.commands.registerCommand(id, handler));
+    }
 
-    // Register command: Add Current Account
-    const addCmd = vscode.commands.registerCommand('cc-switcher.addAccount', async () => {
-        await handleAddAccount();
-    });
-
-    // Register command: Add New Account (with account switching guidance)
-    const addNewCmd = vscode.commands.registerCommand('cc-switcher.addNewAccount', async () => {
-        await handleAddNewAccount();
-    });
-
-    // Register command: Remove Account
-    const removeCmd = vscode.commands.registerCommand('cc-switcher.removeAccount', async () => {
-        await handleRemoveAccount();
-    });
-
-    // Register command: List Accounts
-    const listCmd = vscode.commands.registerCommand('cc-switcher.listAccounts', async () => {
-        await handleListAccounts();
-    });
-
-    // Register command: Rename Account
-    const renameCmd = vscode.commands.registerCommand('cc-switcher.renameAccount', async () => {
-        await handleRenameAccount();
-    });
-
-    // Register command: Link Current Session to Account
-    const linkCmd = vscode.commands.registerCommand('cc-switcher.linkCurrentSession', async () => {
-        await handleLinkSession();
-    });
-
-    // Add commands to subscriptions
-    context.subscriptions.push(switchCmd, addCmd, addNewCmd, removeCmd, listCmd, renameCmd, linkCmd);
+    // Background startup work: never blocks activation
+    void (async () => {
+        await importLegacyStoreOnce(context);
+        await updateStatusBar();
+        const result = await aasLocator.checkForUpdate(false);
+        log(`aas update check: ${JSON.stringify(result)}`);
+    })();
 }
 
 export function deactivate() {
     // Cleanup status bar
     disposeStatusBar();
+}
+
+/**
+ * Import accounts saved by extension versions before 0.3.0 (~/.claude/.cc-switcher) into the aas store, once
+ * aas keeps the old directory untouched and skips accounts it already has, so a repeat is harmless
+ */
+async function importLegacyStoreOnce(context: vscode.ExtensionContext): Promise<void> {
+    if (context.globalState.get<boolean>(STATE_LEGACY_IMPORT_DONE)) {
+        return;
+    }
+    try {
+        const { data } = await aasImportCcSwitcher();
+        log(`Legacy import: imported ${data.imported.length} account(s), skipped ${data.skipped.length}` +
+            (data.skipped.length ? ` (${data.skipped.map(s => `${s.label}: ${s.reason}`).join(', ')})` : ''));
+        await context.globalState.update(STATE_LEGACY_IMPORT_DONE, true);
+    } catch (error) {
+        if (error instanceof AasError && error.code === 'USAGE') {
+            // No old store on this machine: nothing to import
+            log(`Legacy import: nothing to import (${error.message})`);
+            await context.globalState.update(STATE_LEGACY_IMPORT_DONE, true);
+            return;
+        }
+        // Retried on the next activation
+        log(`Legacy import failed: ${error instanceof AasError ? `${error.code}: ${error.message}` : error}`);
+    }
+}
+
+/** Saved account with the "is it the current login" flag the pickers need */
+interface AccountView {
+    account: AasAccount;
+    isCurrent: boolean;
+}
+
+/**
+ * Saved accounts plus the current login status, or undefined after showing an error
+ */
+async function loadAccounts(action: string): Promise<{ accounts: AccountView[]; status: StatusData } | undefined> {
+    try {
+        const [list, status] = await Promise.all([aasList(), aasStatus()]);
+        const currentId = status.status === 'known' ? status.account?.id : undefined;
+        return {
+            accounts: list.accounts.map(account => ({ account, isCurrent: account.id === currentId })),
+            status
+        };
+    } catch (error) {
+        showAasError(action, error);
+        return undefined;
+    }
+}
+
+function accountDetail(account: AasAccount): string {
+    const added = `Added: ${new Date(account.addedAt).toLocaleString()}`;
+    return account.email ? `${account.email} · ${added}` : added;
 }
 
 /**
@@ -98,20 +164,22 @@ const TRASH_BUTTON: vscode.QuickInputButton = {
 };
 
 async function handleSwitchAccount(): Promise<void> {
-    const accounts = listAccounts();
-    const activeId = getActiveAccountId();
-    const loginStatus = getLoginStatus();
+    const loaded = await loadAccounts('Load accounts');
+    if (!loaded) {
+        return;
+    }
+    const { accounts, status } = loaded;
 
     // Create Quick Pick items
     interface AccountQuickPickItem extends vscode.QuickPickItem {
-        accountId: number;
+        accountId: string;
     }
 
-    const items: AccountQuickPickItem[] = accounts.map(acc => ({
-        label: acc.label,
-        description: acc.id === activeId && loginStatus.type === 'known' ? '● Active' : '',
-        detail: `Added: ${new Date(acc.addedAt).toLocaleString()}`,
-        accountId: acc.id,
+    const items: AccountQuickPickItem[] = accounts.map(({ account, isCurrent }) => ({
+        label: account.label,
+        description: isCurrent ? '● Active' : '',
+        detail: accountDetail(account),
+        accountId: account.id,
         buttons: [TRASH_BUTTON]
     }));
 
@@ -134,12 +202,10 @@ async function handleSwitchAccount(): Promise<void> {
         : 'Select account to switch to';
     quickPick.matchOnDescription = true;
 
-    // Only highlight active item when status is known (not when Unknown)
-    if (loginStatus.type === 'known') {
-        const activeItem = items.find(item => item.accountId === activeId);
-        if (activeItem) {
-            quickPick.activeItems = [activeItem];
-        }
+    // Only highlight the active item when the current login is a saved account
+    const activeItem = items.find(item => accounts.find(a => a.account.id === item.accountId)?.isCurrent);
+    if (activeItem) {
+        quickPick.activeItems = [activeItem];
     }
 
     // Show and wait for selection
@@ -157,28 +223,7 @@ async function handleSwitchAccount(): Promise<void> {
             const item = e.item as AccountQuickPickItem;
             quickPick.hide();
             resolve(undefined); // Close Quick Pick before showing dialogs
-
-            if (loginStatus.type === 'known' && item.label === loginStatus.label) {
-                vscode.window.showWarningMessage(
-                    `Cannot remove active account "${item.label}". Switch to another account first.`
-                );
-                return;
-            }
-
-            const confirm = await vscode.window.showWarningMessage(
-                `Remove account "${item.label}"? This will delete the backup credentials.`,
-                { modal: true },
-                'Remove'
-            );
-            if (confirm === 'Remove') {
-                const result = await removeAccount(item.accountId);
-                if (result.success) {
-                    vscode.window.showInformationMessage(result.message);
-                    updateStatusBar();
-                } else {
-                    vscode.window.showErrorMessage(result.message);
-                }
-            }
+            await confirmAndRemove(item.accountId, item.label, accounts);
         });
         quickPick.show();
     });
@@ -196,10 +241,6 @@ async function handleSwitchAccount(): Promise<void> {
         await handleAddNewAccount();
         return;
     }
-    if (selected.description === 'Remove Account') {
-        await handleRemoveAccount();
-        return;
-    }
     if (selected.description === 'Rename Account') {
         await handleRenameAccount();
         return;
@@ -214,33 +255,86 @@ async function handleSwitchAccount(): Promise<void> {
     if (!targetItem.accountId) {
         return;
     }
+    const target = accounts.find(a => a.account.id === targetItem.accountId);
 
     // Don't switch if already active
-    if (targetItem.accountId === activeId) {
-        const account = accounts.find(a => a.id === targetItem.accountId);
-        vscode.window.showInformationMessage(`Already using account: ${account?.label}`);
+    if (target?.isCurrent) {
+        vscode.window.showInformationMessage(`Already using account: ${targetItem.label}`);
         return;
     }
 
-    // Perform switch
-    const result = await switchAccount(targetItem.accountId);
-
-    if (result.success) {
-        vscode.window.showInformationMessage(result.message);
-
-        // Update status bar before reload
-        updateStatusBar();
-
-        // Auto-reload window to apply changes
-        await vscode.commands.executeCommand('workbench.action.reloadWindow');
-    } else {
-        vscode.window.showErrorMessage(result.message);
+    // The current login isn't saved: switching would discard it, so ask first
+    if (status.status === 'unknown') {
+        const email = status.identity?.email;
+        const choice = await vscode.window.showWarningMessage(
+            `The current Claude Code login${email ? ` (${email})` : ''} is not saved. Switching will discard it.`,
+            { modal: true },
+            'Save It First',
+            'Switch Anyway'
+        );
+        if (choice === undefined) {
+            return;
+        }
+        if (choice === 'Save It First') {
+            const saved = await saveCurrentLogin(email ?? undefined, accounts.map(a => a.account.label));
+            if (!saved) {
+                return;
+            }
+        }
     }
+
+    // Perform switch
+    try {
+        log(`Switch: to "${targetItem.label}" (${targetItem.accountId})`);
+        const { data } = await aasSwitch(targetItem.accountId);
+        log(`Switch: done, previous account: ${data.previous?.label ?? 'none'}`);
+        vscode.window.showInformationMessage(`Switched to account: ${data.account.label}`);
+    } catch (error) {
+        showAasError('Switch', error);
+        await updateStatusBar();
+        return;
+    }
+
+    // Update status bar before reload
+    await updateStatusBar();
+
+    // Auto-reload window so Claude Code in this window picks up the new credentials
+    await vscode.commands.executeCommand('workbench.action.reloadWindow');
+}
+
+/**
+ * Confirm, then remove a saved account (refused for the active one)
+ */
+async function confirmAndRemove(accountId: string, label: string, accounts: AccountView[]): Promise<void> {
+    if (accounts.find(a => a.account.id === accountId)?.isCurrent) {
+        vscode.window.showWarningMessage(
+            `Cannot remove active account "${label}". Switch to another account first.`
+        );
+        return;
+    }
+
+    const confirm = await vscode.window.showWarningMessage(
+        `Remove account "${label}"? This will delete its saved credentials.`,
+        { modal: true },
+        'Remove'
+    );
+    if (confirm !== 'Remove') {
+        return;
+    }
+
+    try {
+        await aasRemove(accountId);
+        log(`Remove: removed "${label}" (${accountId})`);
+        vscode.window.showInformationMessage(`Removed account: ${label}`);
+    } catch (error) {
+        showAasError('Remove', error);
+    }
+    await updateStatusBar();
 }
 
 /**
  * Handle Add Account command
- * Prompts user for confirmation, then label, then adds current logged-in account to registry
+ * Prompts user for confirmation, then label, then saves the current logged-in account
  */
 async function handleAddAccount(): Promise<void> {
     // First, confirm the user is logged into the correct account
@@ -255,49 +349,73 @@ async function handleAddAccount(): Promise<void> {
         return; // User cancelled
     }
 
-    // Identify the account; null means it can't be determined, so skip the duplicate check
-    const { identity, source } = await getCurrentIdentity();
-    log(`Add current account: identity=${identity?.email ?? 'unknown'} (source: ${source})`);
-    if (identity?.email) {
-        const existing = findAccountByEmail(identity.email);
-        if (existing) {
-            log(`Add current account: ${identity.email} already registered as "${existing.label}", aborted`);
-            vscode.window.showErrorMessage(
-                `${identity.email} is already registered as "${existing.label}". ` +
-                'Use "Link current session to account" to refresh its saved credentials.'
-            );
-            return;
-        }
+    // Online status: aas may ask `claude auth status` for the email, to prefill the label
+    let status: StatusData;
+    let labels: string[];
+    try {
+        [status, labels] = await vscode.window.withProgress(
+            { location: vscode.ProgressLocation.Notification, title: 'Identifying the current Claude Code account...' },
+            async () => {
+                const [s, list] = await Promise.all([aasStatus(true), aasList()]);
+                return [s, list.accounts.map(a => a.label)] as [StatusData, string[]];
+            }
+        );
+    } catch (error) {
+        showAasError('Add current account', error);
+        return;
+    }
+    log(`Add current account: status=${status.status}, email=${status.identity?.email ?? 'unknown'} (source: ${status.identity?.source ?? 'none'})`);
+
+    if (status.status === 'not_logged_in') {
+        vscode.window.showErrorMessage('Not logged into Claude Code. Please login first.');
+        return;
+    }
+    if (status.status === 'known' && status.account) {
+        const who = status.account.email ?? 'This login';
+        log(`Add current account: already registered as "${status.account.label}", aborted`);
+        vscode.window.showErrorMessage(
+            `${who} is already registered as "${status.account.label}". ` +
+            'Use "Link current session to account" to refresh its saved credentials.'
+        );
+        return;
     }
 
-    const label = await promptForLabel(
-        identity?.email
-            ? `Enter a label for ${identity.email}`
-            : 'Enter a label for your currently logged-in account',
-        identity?.email
-    );
+    await saveCurrentLogin(status.identity?.email ?? undefined, labels);
+}
 
+/**
+ * Ask for a label and save the current login as a new account
+ * @returns true when saved
+ */
+async function saveCurrentLogin(email: string | undefined, takenLabels: string[]): Promise<boolean> {
+    const label = await promptForLabel(
+        email ? `Enter a label for ${email}` : 'Enter a label for your currently logged-in account',
+        takenLabels,
+        email
+    );
     if (!label) {
         log('Add current account: label prompt dismissed');
-        return; // User cancelled
+        return false; // User cancelled
     }
 
-    const result = await addAccount(label, identity ?? undefined);
-    log(`Add current account: ${result.message}`);
-
-    if (result.success) {
-        vscode.window.showInformationMessage(result.message);
-        updateStatusBar();
-    } else {
-        vscode.window.showErrorMessage(result.message);
+    try {
+        const { data } = await aasSave(label);
+        log(`Add current account: saved as "${data.account.label}" (${data.account.id})`);
+        vscode.window.showInformationMessage(`Successfully added account: ${data.account.label}`);
+        await updateStatusBar();
+        return true;
+    } catch (error) {
+        showAasError('Add current account', error);
+        return false;
     }
 }
 
 /**
- * Prompt for a new, unique account label
+ * Prompt for a new, unique account label (aas compares labels case-insensitively)
  * Returns the trimmed label, or undefined if cancelled
  */
-async function promptForLabel(prompt: string, value?: string): Promise<string | undefined> {
+async function promptForLabel(prompt: string, takenLabels: string[], value?: string): Promise<string | undefined> {
+    const taken = new Set(takenLabels.map(l => l.toLocaleLowerCase('en-US')));
     const label = await vscode.window.showInputBox({
         prompt,
         value,
@@ -305,31 +423,37 @@ async function promptForLabel(prompt: string, value?: string): Promise<string | 
         // Login finishes while the user is still in the browser; without this the
         // prompt closes as soon as it appears and the account isn't saved
         ignoreFocusOut: true,
-        validateInput: (input) => {
-            if (!input || input.trim().length === 0) {
-                return 'Label cannot be empty';
-            }
-            // Check if label already exists
-            const accounts = listAccounts();
-            if (accounts.some(acc => acc.label === input.trim())) {
-                return 'This label already exists';
-            }
-            return null;
-        }
+        validateInput: (input) => validateLabel(input, taken)
     });
     return label?.trim() || undefined;
 }
 
+function validateLabel(input: string, taken: Set<string>): string | null {
+    const label = input.trim();
+    if (label.length === 0) {
+        return 'Label cannot be empty';
+    }
+    if (label.length > LABEL_MAX_LENGTH) {
+        return `Label cannot be longer than ${LABEL_MAX_LENGTH} characters`;
+    }
+    if (taken.has(label.toLocaleLowerCase('en-US'))) {
+        return 'This label already exists';
+    }
+    return null;
+}
+
 /**
- * Run `claude auth login` in a dedicated terminal and wait for it to exit
+ * Run the login command aas gave (`claude auth login`) in a dedicated terminal and wait for it to exit
  * Returns the exit code, or undefined if the user cancelled (terminal is killed)
  */
-function runLoginInTerminal(): Thenable<number | undefined> {
+function runLoginInTerminal(login: LoginCommand): Thenable<number | undefined> {
     const isWindows = process.platform === 'win32';
+    const commandLine = [login.command, ...login.args].join(' ');
     const terminal = vscode.window.createTerminal({
         name: 'Claude Login',
         shellPath: isWindows ? (process.env.ComSpec || 'cmd.exe') : (process.env.SHELL || '/bin/sh'),
-        shellArgs: isWindows ? ['/c', 'claude auth login'] : ['-lc', 'claude auth login']
+        shellArgs: isWindows ? ['/c', commandLine] : ['-lc', commandLine],
+        env: login.env
     });
     terminal.show();
 
@@ -360,8 +484,8 @@ function runLoginInTerminal(): Thenable<number | undefined> {
 
 /**
  * Handle Add New Account command
- * Saves the current account, runs `claude auth login`, identifies the new
- * account (claude auth status, falling back to .claude.json), then registers it
+ * aas `login begin` backs up the current account, the extension runs `claude auth login` in a terminal,
+ * then aas `login finish` identifies the new login and saves it (or refreshes the account it already is)
  * Every step is logged to the "CC Account Switcher" output panel
  */
 async function handleAddNewAccount(): Promise<void> {
@@ -381,90 +505,86 @@ async function handleAddNewAccount(): Promise<void> {
         return; // User cancelled
     }
 
-    const previousActiveId = getActiveAccountId();
-    log(`Add new account: started (active account id: ${previousActiveId ?? 'none'})`);
-
     // Keep the current account's latest (possibly rotated) token before login replaces it
-    backupActiveAccount();
-    const previousToken = getCurrentRefreshToken();
-    log('Add new account: current credentials backed up, launching `claude auth login`');
+    let previousId: string | undefined;
+    let loginCommand: LoginCommand;
+    try {
+        const { data } = await aasLoginBegin();
+        previousId = data.backedUp?.id;
+        loginCommand = data.loginCommand;
+        log(`Add new account: started (previous status: ${data.previousStatus}, backed up: ${data.backedUp?.label ?? 'nothing'})`);
+    } catch (error) {
+        showAasError('Add new account', error);
+        return;
+    }
 
-    const exitCode = await runLoginInTerminal();
+    log(`Add new account: launching \`${[loginCommand.command, ...loginCommand.args].join(' ')}\``);
+    const exitCode = await runLoginInTerminal(loginCommand);
     if (exitCode === undefined) {
         log('Add new account: cancelled by user, terminal killed');
         vscode.window.showInformationMessage('Add new account cancelled. Nothing was changed.');
         return;
     }
+    log(`Add new account: login exited with code ${exitCode}`);
 
-    const newToken = getCurrentRefreshToken();
-    const tokenChanged = !!newToken && newToken !== previousToken;
-    log(`Add new account: login exited with code ${exitCode}, credentials changed: ${tokenChanged}`);
-    if (!tokenChanged) {
-        vscode.window.showErrorMessage(
-            `Login did not complete (exit code ${exitCode}). Credentials are unchanged; no account was added.`
-        );
-        return;
-    }
+    try {
+        let { data: finish } = await aasLoginFinish();
+        log(`Add new account: login finish -> ${finish.outcome} (email: ${finish.email ?? 'unknown'})`);
 
-    // From here on the live credentials belong to the freshly logged-in account
-    const { identity, source } = await getCurrentIdentity();
-    log(`Add new account: identity=${identity?.email ?? 'unknown'} (source: ${source})`);
-    if (!identity?.email) {
-        clearActiveAccount();
-        updateStatusBar();
-        vscode.window.showErrorMessage(
-            'Login succeeded, but the account could not be identified. ' +
-            'Use "Add current account" to save it manually.'
-        );
-        return;
-    }
-
-    const existing = findAccountByEmail(identity.email);
-    if (existing) {
-        // Same account signed in again: refresh its saved credentials instead of duplicating it
-        const linkResult = await linkCurrentSession(existing.id, identity.email);
-        log(`Add new account: ${identity.email} already registered as "${existing.label}"; ${linkResult.message}`);
-        updateStatusBar();
-        if (!linkResult.success) {
-            vscode.window.showErrorMessage(linkResult.message);
+        if (finish.outcome === 'login_incomplete') {
+            vscode.window.showErrorMessage(
+                `Login did not complete (exit code ${exitCode}). Credentials are unchanged; no account was added.`
+            );
             return;
         }
-        vscode.window.showWarningMessage(
-            `You signed in as ${identity.email}, which is already registered as "${existing.label}". ` +
-            'Its saved credentials were refreshed. To add a different account, sign out of claude.ai in the browser and try again.'
-        );
-        if (existing.id !== previousActiveId) {
-            await vscode.commands.executeCommand('workbench.action.reloadWindow');
+
+        if (finish.outcome === 'refreshed_existing' && finish.account) {
+            // Same account signed in again: aas refreshed its saved credentials instead of duplicating it
+            await updateStatusBar();
+            vscode.window.showWarningMessage(
+                `You signed in as ${finish.email ?? finish.account.label}, which is already registered as "${finish.account.label}". ` +
+                'Its saved credentials were refreshed. To add a different account, sign out of claude.ai in the browser and try again.'
+            );
+            if (finish.account.id !== previousId) {
+                await vscode.commands.executeCommand('workbench.action.reloadWindow');
+            }
+            return;
         }
-        return;
+
+        if (finish.outcome === 'needs_label') {
+            const labels = (await aasList()).accounts.map(a => a.label);
+            const label = await promptForLabel(
+                finish.email ? `Logged in as ${finish.email}. Enter a label for this account` : 'Logged in. Enter a label for this account',
+                labels,
+                finish.email ?? undefined
+            );
+            if (!label) {
+                log('Add new account: label prompt dismissed; account not saved');
+                await updateStatusBar();
+                vscode.window.showWarningMessage(
+                    `Logged in${finish.email ? ` as ${finish.email}` : ''}, but it was not saved (status shows "Unknown"). ` +
+                    'Use "Add current account" to save it, or switch back to a saved account.'
+                );
+                return;
+            }
+            finish = (await aasLoginFinish(label)).data;
+            log(`Add new account: login finish --label "${label}" -> ${finish.outcome}`);
+        }
+
+        if ((finish.outcome === 'saved' || finish.outcome === 'refreshed_existing') && finish.account) {
+            vscode.window.showInformationMessage(`Successfully added account: ${finish.account.label}`);
+            await updateStatusBar();
+            // Reload so the Claude Code extension in this window picks up the new credentials
+            await vscode.commands.executeCommand('workbench.action.reloadWindow');
+            return;
+        }
+
+        log(`Add new account: unexpected outcome ${finish.outcome}`);
+        vscode.window.showErrorMessage(`Adding the account ended unexpectedly (${finish.outcome}). See the output panel.`);
+    } catch (error) {
+        showAasError('Add new account', error);
+        await updateStatusBar();
     }
-
-    const label = await promptForLabel(`Logged in as ${identity.email}. Enter a label for this account`, identity.email);
-    if (!label) {
-        log('Add new account: label prompt dismissed; account not saved, active account cleared');
-        clearActiveAccount();
-        updateStatusBar();
-        vscode.window.showWarningMessage(
-            `Logged in as ${identity.email}, but it was not saved (status shows "Unknown"). ` +
-            'Use "Add current account" to save it, or switch back to a saved account.'
-        );
-        return;
-    }
-
-    const result = await addAccount(label, identity);
-    log(`Add new account: ${result.message}`);
-    if (!result.success) {
-        clearActiveAccount();
-        updateStatusBar();
-        vscode.window.showErrorMessage(result.message);
-        return;
-    }
-
-    vscode.window.showInformationMessage(result.message);
-    updateStatusBar();
-
-    // Reload so the Claude Code extension in this window picks up the new credentials
-    await vscode.commands.executeCommand('workbench.action.reloadWindow');
 }
 
 /**
@@ -472,26 +592,27 @@ async function handleAddNewAccount(): Promise<void> {
  * Shows Quick Pick to select account to remove
  */
 async function handleRemoveAccount(): Promise<void> {
-    const accounts = listAccounts();
+    const loaded = await loadAccounts('Load accounts');
+    if (!loaded) {
+        return;
+    }
+    const { accounts } = loaded;
 
     if (accounts.length === 0) {
         vscode.window.showInformationMessage('No accounts to remove.');
         return;
     }
 
-    const loginStatus = getLoginStatus();
-    const activeLabel = loginStatus.type === 'known' ? loginStatus.label : null;
-
     // Create Quick Pick items
     interface RemoveQuickPickItem extends vscode.QuickPickItem {
-        accountId: number;
+        accountId: string;
     }
 
-    const items: RemoveQuickPickItem[] = accounts.map(acc => ({
-        label: acc.label,
-        description: acc.label === activeLabel ? '(Active - cannot remove)' : '',
-        detail: `Added: ${new Date(acc.addedAt).toLocaleString()}`,
-        accountId: acc.id
+    const items: RemoveQuickPickItem[] = accounts.map(({ account, isCurrent }) => ({
+        label: account.label,
+        description: isCurrent ? '(Active - cannot remove)' : '',
+        detail: accountDetail(account),
+        accountId: account.id
     }));
 
     // Show Quick Pick
@@ -503,26 +624,7 @@ async function handleRemoveAccount(): Promise<void> {
         return; // User cancelled
     }
 
-    // Confirm removal
-    const confirm = await vscode.window.showWarningMessage(
-        `Remove account "${selected.label}"? This will delete the backup credentials.`,
-        { modal: true },
-        'Remove'
-    );
-
-    if (confirm !== 'Remove') {
-        return;
-    }
-
-    // Perform removal
-    const result = await removeAccount(selected.accountId);
-
-    if (result.success) {
-        vscode.window.showInformationMessage(result.message);
-        updateStatusBar();
-    } else {
-        vscode.window.showErrorMessage(result.message);
-    }
+    await confirmAndRemove(selected.accountId, selected.label, accounts);
 }
 
 /**
@@ -530,18 +632,20 @@ async function handleRemoveAccount(): Promise<void> {
  * Shows information message with all managed accounts
  */
 async function handleListAccounts(): Promise<void> {
-    const accounts = listAccounts();
+    const loaded = await loadAccounts('Load accounts');
+    if (!loaded) {
+        return;
+    }
+    const { accounts } = loaded;
 
     if (accounts.length === 0) {
         vscode.window.showInformationMessage('No accounts managed yet.');
         return;
     }
 
-    const loginStatus = getLoginStatus();
-    const activeLabel = loginStatus.type === 'known' ? loginStatus.label : null;
-    const accountList = accounts.map(acc => {
-        const active = acc.label === activeLabel ? ' (Active)' : '';
-        return `• ${acc.label}${active}`;
+    const accountList = accounts.map(({ account, isCurrent }) => {
+        const active = isCurrent ? ' (Active)' : '';
+        return `• ${account.label}${active}`;
     }).join('\n');
 
     vscode.window.showInformationMessage(
@@ -555,7 +659,11 @@ async function handleListAccounts(): Promise<void> {
  * Shows Quick Pick to select account, then InputBox for new label
  */
 async function handleRenameAccount(): Promise<void> {
-    const accounts = listAccounts();
+    const loaded = await loadAccounts('Load accounts');
+    if (!loaded) {
+        return;
+    }
+    const { accounts } = loaded;
 
     if (accounts.length === 0) {
         vscode.window.showInformationMessage('No accounts to rename.');
@@ -563,14 +671,14 @@ async function handleRenameAccount(): Promise<void> {
     }
 
     interface RenameQuickPickItem extends vscode.QuickPickItem {
-        accountId: number;
+        accountId: string;
     }
 
     const selected = await vscode.window.showQuickPick(
-        accounts.map(acc => ({
-            label: acc.label,
-            detail: `Added: ${new Date(acc.addedAt).toLocaleString()}`,
-            accountId: acc.id
+        accounts.map(({ account }) => ({
+            label: account.label,
+            detail: accountDetail(account),
+            accountId: account.id
         } as RenameQuickPickItem)),
         { placeHolder: 'Select account to rename' }
     );
@@ -579,14 +687,16 @@ async function handleRenameAccount(): Promise<void> {
         return;
     }
 
+    // Labels of the other accounts; changing only the case of its own label is allowed
+    const taken = new Set(
+        accounts.filter(a => a.account.id !== selected.accountId).map(a => a.account.label.toLocaleLowerCase('en-US'))
+    );
     const newLabel = await vscode.window.showInputBox({
         prompt: `Enter new label for "${selected.label}"`,
         value: selected.label,
         validateInput: (value) => {
-            if (!value?.trim()) { return 'Label cannot be empty'; }
             if (value.trim() === selected.label) { return 'Same as current label'; }
-            if (listAccounts().some(a => a.label === value.trim())) { return 'Label already exists'; }
-            return null;
+            return validateLabel(value, taken);
         }
     });
 
@@ -594,13 +704,14 @@ async function handleRenameAccount(): Promise<void> {
         return;
     }
 
-    const result = renameAccount(selected.accountId, newLabel.trim());
-    if (result.success) {
-        vscode.window.showInformationMessage(result.message);
-        updateStatusBar();
-    } else {
-        vscode.window.showErrorMessage(result.message);
+    try {
+        const { data } = await aasRename(selected.accountId, newLabel.trim());
+        log(`Rename: "${data.previousLabel}" -> "${data.account.label}"`);
+        vscode.window.showInformationMessage(`Renamed account "${data.previousLabel}" to "${data.account.label}"`);
+    } catch (error) {
+        showAasError('Rename', error);
     }
+    await updateStatusBar();
 }
 
 /**
@@ -608,7 +719,11 @@ async function handleRenameAccount(): Promise<void> {
  * Shows Quick Pick to select which registered account the current session belongs to
  */
 async function handleLinkSession(): Promise<void> {
-    const accounts = listAccounts();
+    const loaded = await loadAccounts('Load accounts');
+    if (!loaded) {
+        return;
+    }
+    const { accounts } = loaded;
 
     if (accounts.length === 0) {
         vscode.window.showInformationMessage('No accounts registered. Add an account first.');
@@ -616,14 +731,14 @@ async function handleLinkSession(): Promise<void> {
     }
 
     interface LinkQuickPickItem extends vscode.QuickPickItem {
-        accountId: number;
+        accountId: string;
     }
 
     const selected = await vscode.window.showQuickPick(
-        accounts.map(acc => ({
-            label: acc.label,
-            detail: `Added: ${new Date(acc.addedAt).toLocaleString()}`,
-            accountId: acc.id
+        accounts.map(({ account }) => ({
+            label: account.label,
+            detail: accountDetail(account),
+            accountId: account.id
         } as LinkQuickPickItem)),
         { placeHolder: 'Which account does the current session belong to?' }
     );
@@ -632,11 +747,52 @@ async function handleLinkSession(): Promise<void> {
         return;
     }
 
-    const result = await linkCurrentSession(selected.accountId);
-    if (result.success) {
-        vscode.window.showInformationMessage(result.message);
-        updateStatusBar();
-    } else {
-        vscode.window.showErrorMessage(result.message);
+    try {
+        const { data } = await aasLink(selected.accountId);
+        log(`Link: current session linked to "${data.account.label}" (${data.account.id})`);
+        vscode.window.showInformationMessage(`Linked current session to account: ${data.account.label}`);
+    } catch (error) {
+        showAasError('Link session', error);
     }
+    await updateStatusBar();
+}
+
+/**
+ * Handle Update aas CLI command
+ * Checks GitHub Release now, ignoring the daily limit and the auto-update setting
+ */
+async function handleUpdateCli(): Promise<void> {
+    if (!locator) {
+        return;
+    }
+    const aasLocator = locator;
+    const result = await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: 'Checking GitHub for a newer aas CLI...' },
+        () => aasLocator.checkForUpdate(true)
+    );
+    log(`aas update check (manual): ${JSON.stringify(result)}`);
+
+    const active = aasLocator.active();
+    switch (result.kind) {
+        case 'updated':
+            vscode.window.showInformationMessage(`aas CLI updated: ${result.from} → ${result.to}`);
+            break;
+        case 'up-to-date':
+            vscode.window.showInformationMessage(
+                `aas CLI is up to date (${result.version}).` +
+                (active.source === 'setting' ? ' Note: ccSwitcher.aasPath is set, so that copy is used instead.' : '')
+            );
+            break;
+        case 'incompatible':
+            // The updater already told the user once; repeat for the manual check
+            vscode.window.showWarningMessage(`aas ${result.version} needs a newer version of CC Account Switcher.`);
+            break;
+        case 'failed':
+            vscode.window.showErrorMessage(`Could not update the aas CLI: ${result.message}`);
+            break;
+        case 'skipped':
+            vscode.window.showInformationMessage(`aas update skipped: ${result.reason}`);
+            break;
+    }
+    await updateStatusBar();
 }

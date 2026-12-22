@@ -3,9 +3,10 @@
   "displayName": "Claude Code Account Switcher",
   "description": "Switch between multiple Claude Code accounts without browser re-authentication",
   "publisher": "GaiusSheh",
-  "version": "0.2.1",
+  "version": "0.3.0",
+  "license": "MIT",
   "engines": {
-    "vscode": "^1.80.0"
+    "vscode": "^1.101.0"
   },
   "categories": [
     "Other"
@@ -43,11 +44,32 @@
       {
         "command": "cc-switcher.linkCurrentSession",
         "title": "CC Switcher: Link Current Session to Account"
+      },
+      {
+        "command": "cc-switcher.updateCli",
+        "title": "CC Switcher: Update aas CLI"
       }
-    ]
+    ],
+    "configuration": {
+      "title": "CC Account Switcher",
+      "properties": {
+        "ccSwitcher.autoUpdateCli": {
+          "type": "boolean",
+          "default": true,
+          "description": "Check GitHub Release for a newer aas CLI (agent-account-switch) once a day and use it after verifying its checksum."
+        },
+        "ccSwitcher.aasPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Path to an aas.cjs to use instead of the bundled or downloaded one (for debugging). Run with VS Code's own Node."
+        }
+      }
+    }
   },
   "scripts": {
     "vscode:prepublish": "npm run compile",
+    "fetch-aas": "node scripts/fetch-aas.mjs",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "pretest": "npm run compile",
